@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "id": "arthur-pbty.navidrome",
+  "name": "Navidrome",
+  "version": "1.0.0",
+  "author": "Arthur Puechberty",
+  "license": "MIT",
+  "description": "Play your Navidrome (or any Subsonic server) library from the bar: search, albums, artists, playlists, favourites, shuffle, artist radio, scrobbling. One helper process, mpv with media keys, password in the keyring.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Navidrome",
+    "description": "Now playing in the bar. Left click: player, search and library. Right click: play/pause. Middle click: next. Scroll: volume.",
+    "category": "Media",
+    "aliases": [
+      "music",
+      "navidrome",
+      "subsonic",
+      "player",
+      "musique"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "barLabel": "title",
+      "labelMaxChars": 28,
+      "hideWhenIdle": "Off",
+      "trackNotifications": "Off"
+    },
+    "schema": [
+      {
+        "key": "barLabel",
+        "type": "enum",
+        "label": "Text next to the icon",
+        "options": [
+          "none",
+          "title",
+          "artistTitle"
+        ],
+        "defaultValue": "title"
+      },
+      {
+        "key": "labelMaxChars",
+        "type": "integer",
+        "label": "Longest label (characters)",
+        "min": 8,
+        "max": 80,
+        "step": 1,
+        "defaultValue": 28
+      },
+      {
+        "key": "hideWhenIdle",
+        "type": "enum",
+        "label": "Hide when nothing is queued",
+        "options": [
+          "On",
+          "Off"
+        ],
+        "defaultValue": "Off"
+      },
+      {
+        "key": "trackNotifications",
+        "type": "enum",
+        "label": "Notify on track change",
+        "description": "Only while the player card is closed.",
+        "options": [
+          "On",
+          "Off"
+        ],
+        "defaultValue": "Off"
+      }
+    ]
+  },
+  "homepage": "https://github.com/arthur-pbty/omarchy-navidrome"
+}

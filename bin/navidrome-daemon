@@ -1,0 +1,1394 @@
+#!/usr/bin/env python3
+"""Navidrome for Omarchy: one long-running helper per shell.
+
+The bar widget starts this once and talks to it over stdin/stdout with one
+JSON object per line. Nothing is spawned per click, and no command is ever
+dropped: requests are queued, network calls run on a small thread pool, and
+player commands go straight to mpv over a single persistent IPC socket.
+
+  in:  {"id": 7, "cmd": "album", "albumId": "..."}
+  out: {"type": "reply", "id": 7, "ok": true, "data": {...}}
+       {"type": "reply", "id": 7, "ok": false, "error": "auth"}
+       {"type": "state", ...}      pushed whenever playback changes
+       {"type": "session", ...}    pushed when login state changes
+
+mpv is started detached with a fixed socket in $XDG_RUNTIME_DIR, so music
+keeps playing when the shell reloads the plugin; the next helper reattaches
+to it and reads the queue back from the state file. mpv-mpris is loaded when
+installed, so media keys and playerctl work.
+
+Secrets: the password lives in the desktop keyring (secret-tool), passed on
+stdin only. Stream URLs carry a salted token, so they are sent to mpv over
+its private socket, never on a command line, and never written to disk.
+
+Only the Python standard library is used.
+"""
+
+import hashlib
+import json
+import os
+import queue
+import random
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+APP = "omarchy-navidrome"
+CLIENT = "omarchy-navidrome"
+API_VERSION = "1.16.1"
+SECRET_SERVICE = "omarchy-navidrome"
+
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "omarchy", "navidrome")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), APP)
+QUEUE_FILE = os.path.join(STATE_DIR, "queue.json")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), APP, "covers")
+
+MAX_JSON_BYTES = 8 * 1024 * 1024
+MAX_COVER_BYTES = 6 * 1024 * 1024
+MAX_LIST = 500
+MAX_QUEUE = 2000
+MAX_STR = 300
+HTTP_TIMEOUT = 12
+ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+MPRIS_SCRIPTS = ("/usr/lib/mpv-mpris/mpris.so", "/etc/mpv/scripts/mpris.so", "/usr/share/mpv/scripts/mpris.so")
+
+
+def log(*parts):
+    print("navidrome:", *parts, file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------ output
+
+# Every monitor's bar builds its own copy of the widget, and each starts this
+# helper. The first one to take the lock serves them all: its own stdio is
+# one client, the others connect to its control socket. Replies go to the
+# client that asked; state and session updates go to every client.
+
+def encode(obj):
+    return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+class StdioClient:
+    def __init__(self):
+        self.lock = threading.Lock()
+
+    def send(self, obj):
+        data = encode(obj)
+        with self.lock:
+            try:
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+            except (BrokenPipeError, ValueError):
+                os._exit(0)
+
+
+class SocketClient:
+    def __init__(self, conn):
+        self.conn = conn
+        self.lock = threading.Lock()
+
+    def send(self, obj):
+        data = encode(obj)
+        with self.lock:
+            try:
+                self.conn.sendall(data)
+            except OSError:
+                HUB.drop(self)
+
+
+class Hub:
+    def __init__(self):
+        self.clients = []
+        self.lock = threading.Lock()
+
+    def add(self, c):
+        with self.lock:
+            self.clients.append(c)
+
+    def drop(self, c):
+        with self.lock:
+            if c in self.clients:
+                self.clients.remove(c)
+        if isinstance(c, SocketClient):
+            try:
+                c.conn.close()
+            except OSError:
+                pass
+
+    def broadcast(self, obj):
+        with self.lock:
+            clients = list(self.clients)
+        for c in clients:
+            c.send(obj)
+
+
+HUB = Hub()
+
+
+def emit(obj):
+    HUB.broadcast(obj)
+
+
+def runtime_dir():
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime):
+        return runtime
+    runtime = os.path.join("/tmp", "%s-%d" % (APP, os.getuid()))
+    if os.path.islink(runtime):
+        raise SystemExit("refusing symlinked runtime dir")
+    private_dir(runtime)
+    st = os.lstat(runtime)
+    if st.st_uid != os.getuid():
+        raise SystemExit("runtime dir not owned by this user")
+    return runtime
+
+
+class ApiError(Exception):
+    def __init__(self, code, message=""):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+
+# ------------------------------------------------------------------ helpers
+
+def s(value, limit=MAX_STR):
+    """Bounded plain string."""
+    if value is None:
+        return ""
+    text = str(value).replace("\x00", "")
+    return text[:limit]
+
+
+def ident(value):
+    text = s(value, 128)
+    return text if ID_RE.match(text) else ""
+
+
+def num(value, default=0, lo=0, hi=10 ** 9):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def write_private(path, data):
+    private_dir(os.path.dirname(path))
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def read_small(path, limit=1024 * 1024):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+        return None
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def normalize_url(url):
+    url = s(url, 500).strip().rstrip("/")
+    if not url:
+        raise ApiError("badUrl")
+    if "://" not in url:
+        url = "https://" + url
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ApiError("badUrl")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise ApiError("badUrl")
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+
+
+# ------------------------------------------------------------------ keyring
+
+def keyring_lookup(server, user):
+    if not shutil.which("secret-tool"):
+        raise ApiError("noKeyring")
+    try:
+        out = subprocess.run(["secret-tool", "lookup", "service", SECRET_SERVICE, "server", server, "username", user],
+                             capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise ApiError("noKeyring")
+    if out.returncode != 0:
+        return None
+    return out.stdout.decode("utf-8", "replace")
+
+
+def keyring_store(server, user, password):
+    if not shutil.which("secret-tool"):
+        raise ApiError("noKeyring")
+    try:
+        out = subprocess.run(["secret-tool", "store", "--label=Navidrome (%s@%s)" % (user, server),
+                              "service", SECRET_SERVICE, "server", server, "username", user],
+                             input=password.encode("utf-8"), capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise ApiError("noKeyring")
+    if out.returncode != 0:
+        raise ApiError("noKeyring")
+
+
+def keyring_clear(server, user):
+    if shutil.which("secret-tool"):
+        subprocess.run(["secret-tool", "clear", "service", SECRET_SERVICE, "server", server, "username", user],
+                       capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
+
+
+# ------------------------------------------------------------------ subsonic
+
+class Subsonic:
+    def __init__(self, server, user, password):
+        self.server = server
+        self.user = user
+        self._password = password
+
+    def params(self, extra=None):
+        salt = secrets.token_hex(8)
+        token = hashlib.md5((self._password + salt).encode("utf-8")).hexdigest()
+        p = [("u", self.user), ("t", token), ("s", salt), ("v", API_VERSION), ("c", CLIENT)]
+        if extra:
+            for k, v in extra:
+                if v is not None:
+                    p.append((k, str(v)))
+        return p
+
+    def url(self, endpoint, extra=None):
+        return "%s/rest/%s?%s" % (self.server, endpoint, urllib.parse.urlencode(self.params(extra)))
+
+    def call(self, endpoint, extra=None):
+        req = urllib.request.Request(self.url(endpoint, [("f", "json")] + list(extra or [])),
+                                     headers={"User-Agent": CLIENT})
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                raw = resp.read(MAX_JSON_BYTES + 1)
+        except urllib.error.HTTPError as err:
+            raise ApiError("auth" if err.code in (401, 403) else "http", "HTTP %d" % err.code)
+        except (urllib.error.URLError, OSError, TimeoutError) as err:
+            raise ApiError("network", s(getattr(err, "reason", err), 200))
+        if len(raw) > MAX_JSON_BYTES:
+            raise ApiError("tooBig")
+        try:
+            body = json.loads(raw.decode("utf-8", "replace"))["subsonic-response"]
+        except (ValueError, KeyError, TypeError):
+            raise ApiError("badResponse")
+        if body.get("status") != "ok":
+            err = body.get("error") or {}
+            code = num(err.get("code"), 0)
+            raise ApiError("auth" if code in (40, 41, 44) else "server", s(err.get("message"), 200))
+        return body
+
+    def download(self, endpoint, extra, dest, limit):
+        req = urllib.request.Request(self.url(endpoint, extra), headers={"User-Agent": CLIENT})
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                ctype = resp.headers.get("Content-Type", "")
+                if not ctype.startswith("image/"):
+                    raise ApiError("badResponse")
+                data = resp.read(limit + 1)
+        except urllib.error.HTTPError as err:
+            raise ApiError("http", "HTTP %d" % err.code)
+        except (urllib.error.URLError, OSError, TimeoutError) as err:
+            raise ApiError("network", s(getattr(err, "reason", err), 200))
+        if len(data) > limit:
+            raise ApiError("tooBig")
+        private_dir(os.path.dirname(dest))
+        tmp = dest + ".%d.tmp" % threading.get_ident()
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, dest)
+
+
+# ------------------------------------------------------------------ shaping
+
+def song(d):
+    if not isinstance(d, dict) or not ident(d.get("id")):
+        return None
+    suffix = s(d.get("suffix"), 12).upper()
+    rate = num(d.get("bitRate"), 0, 0, 100000)
+    return {
+        "id": ident(d.get("id")),
+        "title": s(d.get("title")) or "?",
+        "artist": s(d.get("artist") or d.get("displayArtist")),
+        "artistId": ident(d.get("artistId")),
+        "album": s(d.get("album")),
+        "albumId": ident(d.get("albumId")),
+        "coverArt": ident(d.get("coverArt")),
+        "duration": num(d.get("duration"), 0, 0, 10 ** 6),
+        "track": num(d.get("track"), 0, 0, 10000),
+        "disc": num(d.get("discNumber"), 0, 0, 1000),
+        "year": num(d.get("year"), 0, 0, 9999),
+        "starred": bool(d.get("starred")),
+        "format": suffix if suffix in ("FLAC", "ALAC", "WAV", "AIFF", "DSF") or not rate else "%s %d" % (suffix, rate),
+    }
+
+
+def album(d):
+    if not isinstance(d, dict) or not ident(d.get("id")):
+        return None
+    return {
+        "id": ident(d.get("id")),
+        "name": s(d.get("name") or d.get("title") or d.get("album")) or "?",
+        "artist": s(d.get("artist") or d.get("displayArtist")),
+        "artistId": ident(d.get("artistId")),
+        "coverArt": ident(d.get("coverArt")),
+        "year": num(d.get("year"), 0, 0, 9999),
+        "songCount": num(d.get("songCount"), 0, 0, 100000),
+        "duration": num(d.get("duration"), 0, 0, 10 ** 7),
+        "starred": bool(d.get("starred")),
+    }
+
+
+def artist(d):
+    if not isinstance(d, dict) or not ident(d.get("id")):
+        return None
+    return {
+        "id": ident(d.get("id")),
+        "name": s(d.get("name")) or "?",
+        "albumCount": num(d.get("albumCount"), 0, 0, 100000),
+        "coverArt": ident(d.get("coverArt")),
+        "starred": bool(d.get("starred")),
+    }
+
+
+def playlist(d):
+    if not isinstance(d, dict) or not ident(d.get("id")):
+        return None
+    return {
+        "id": ident(d.get("id")),
+        "name": s(d.get("name")) or "?",
+        "songCount": num(d.get("songCount"), 0, 0, 100000),
+        "duration": num(d.get("duration"), 0, 0, 10 ** 8),
+        "coverArt": ident(d.get("coverArt")),
+        "owner": s(d.get("owner"), 100),
+    }
+
+
+def shaped(items, fn, limit=MAX_LIST):
+    out = []
+    if isinstance(items, dict):
+        items = [items]
+    for it in items or []:
+        v = fn(it)
+        if v is not None:
+            out.append(v)
+            if len(out) >= limit:
+                break
+    return out
+
+
+# ------------------------------------------------------------------ mpv
+
+class Mpv:
+    """One persistent connection to a detached mpv."""
+
+    def __init__(self, on_event):
+        self.sock_path = os.path.join(runtime_dir(), APP + "-mpv.sock")
+        self.on_event = on_event
+        self.sock = None
+        self.lock = threading.Lock()
+        self.pending = {}
+        self.next_req = 1
+        self.reader = None
+        # Events are handled on their own thread: the reader must never wait
+        # on application locks, or a command holding one would never get
+        # its reply.
+        self.events = queue.Queue()
+        threading.Thread(target=self._dispatch, daemon=True).start()
+
+    def _dispatch(self):
+        while True:
+            msg = self.events.get()
+            try:
+                self.on_event(msg)
+            except Exception as err:
+                log("event failed:", repr(err))
+
+    def alive(self):
+        return self.sock is not None
+
+    def _connect(self):
+        if not os.path.exists(self.sock_path):
+            return False
+        sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sk.settimeout(2)
+        try:
+            sk.connect(self.sock_path)
+        except OSError:
+            sk.close()
+            return False
+        sk.settimeout(None)
+        self.sock = sk
+        self.reader = threading.Thread(target=self._read, args=(sk,), daemon=True)
+        self.reader.start()
+        for i, prop in enumerate(("pause", "playlist-pos", "duration", "volume", "idle-active", "loop-file",
+                                  "loop-playlist"), start=1):
+            self._send_raw({"command": ["observe_property", i, prop]})
+        return True
+
+    def ensure(self):
+        if self.sock:
+            return True
+        if self._connect():
+            return True
+        mpv = shutil.which("mpv")
+        if not mpv:
+            raise ApiError("noMpv")
+        try:
+            os.unlink(self.sock_path)
+        except OSError:
+            pass
+        args = [mpv, "--idle=yes", "--no-video", "--no-terminal", "--no-config", "--audio-display=no",
+                "--input-ipc-server=" + self.sock_path, "--volume=%d" % self.saved_volume(),
+                "--cache=yes", "--demuxer-max-bytes=64MiB", "--network-timeout=15",
+                "--audio-client-name=Navidrome"]
+        for so in MPRIS_SCRIPTS:
+            if os.path.isfile(so):
+                args.append("--script=" + so)
+                break
+        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+        for _ in range(60):
+            time.sleep(0.1)
+            if self._connect():
+                return True
+        raise ApiError("noMpv")
+
+    def saved_volume(self):
+        try:
+            return num(json.loads(read_small(QUEUE_FILE) or "{}").get("volume"), 80, 0, 130)
+        except ValueError:
+            return 80
+
+    def _send_raw(self, obj):
+        data = (json.dumps(obj) + "\n").encode("utf-8")
+        with self.lock:
+            if not self.sock:
+                return False
+            try:
+                self.sock.sendall(data)
+                return True
+            except OSError:
+                self._drop()
+                return False
+
+    def _drop(self):
+        sk, self.sock = self.sock, None
+        if sk:
+            try:
+                sk.close()
+            except OSError:
+                pass
+        for ev in list(self.pending.values()):
+            ev["reply"] = {"error": "disconnected"}
+            ev["event"].set()
+        self.pending.clear()
+
+    def command(self, *args, wait=True):
+        self.ensure()
+        if not wait:
+            return self._send_raw({"command": list(args)})
+        with self.lock:
+            rid = self.next_req
+            self.next_req += 1
+        slot = {"event": threading.Event(), "reply": None}
+        self.pending[rid] = slot
+        if not self._send_raw({"command": list(args), "request_id": rid}):
+            self.pending.pop(rid, None)
+            return None
+        slot["event"].wait(5)
+        self.pending.pop(rid, None)
+        reply = slot["reply"] or {}
+        return reply.get("data") if reply.get("error") == "success" else None
+
+    def get(self, prop):
+        return self.command("get_property", prop)
+
+    def set(self, prop, value):
+        return self.command("set_property", prop, value, wait=False)
+
+    def _read(self, sk):
+        buf = b""
+        while True:
+            try:
+                chunk = sk.recv(65536)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    msg = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                rid = msg.get("request_id")
+                if rid is not None and rid in self.pending:
+                    self.pending[rid]["reply"] = msg
+                    self.pending[rid]["event"].set()
+                elif "event" in msg:
+                    self.events.put(msg)
+        if self.sock is sk:
+            with self.lock:
+                self._drop()
+            self.events.put({"event": "mpv-gone"})
+
+    def quit(self):
+        if self.sock:
+            self._send_raw({"command": ["quit"]})
+
+
+# ------------------------------------------------------------------ app
+
+class App:
+    def __init__(self):
+        self.api = None
+        self.session = {"state": "starting", "server": "", "user": "", "error": ""}
+        self.settled = threading.Condition()
+        self.queue = []          # list of song dicts, same order as mpv's playlist
+        self.queue_rev = 0
+        self.pos = -1
+        self.paused = True
+        self.duration = 0
+        self.volume = 80
+        self.repeat = "off"      # off | all | one
+        self.shuffled = False
+        self.idle = True
+        self.position = 0.0
+        self.state_lock = threading.RLock()
+        self.scrobbled_for = None    # (pos, id) already submitted
+        self.now_playing_for = None
+        self.pool = ThreadPoolExecutor(max_workers=4)
+        self.covers = ThreadPoolExecutor(max_workers=3)
+        self.player_q = queue.Queue()
+        self.mpv = Mpv(self.on_mpv_event)
+        self._push_pending = False
+        self._last_push = 0
+        self.restoring = False
+
+    # --------------------------------------------------------- lifecycle
+
+    def start(self):
+        threading.Thread(target=self.player_loop, daemon=True).start()
+        threading.Thread(target=self.ticker, daemon=True).start()
+        self.pool.submit(self.restore_session)
+        self.pool.submit(prune_covers)
+        # Read the saved queue before mpv's first events can overwrite it.
+        try:
+            saved = json.loads(read_small(QUEUE_FILE, 8 * 1024 * 1024) or "{}")
+        except ValueError:
+            saved = {}
+        self.restoring = True
+        try:
+            self.restore_queue(saved if isinstance(saved, dict) else {}, offline=not self.mpv._connect())
+        finally:
+            self.restoring = False
+        self.push_state()
+
+    def restore_session(self):
+        try:
+            cfg = json.loads(read_small(CONFIG_FILE) or "{}")
+        except ValueError:
+            cfg = {}
+        server, user = s(cfg.get("server"), 500), s(cfg.get("user"), 200)
+        if not server or not user:
+            self.set_session("loggedOut", "", "")
+            return
+        self.set_session("connecting", server, user)
+        try:
+            password = keyring_lookup(server, user)
+        except ApiError as err:
+            self.set_session("error", server, user, err.code)
+            return
+        if password is None:
+            self.set_session("loggedOut", server, user, "noPassword")
+            return
+        self.api = Subsonic(server, user, password)
+        self.verify()
+
+    def verify(self):
+        api = self.api
+        try:
+            api.call("ping.view")
+            self.set_session("ready", api.server, api.user)
+        except ApiError as err:
+            self.set_session("error" if err.code != "auth" else "loggedOut", api.server, api.user, err.code)
+            if err.code != "auth":
+                # Server unreachable (laptop off the LAN, VPN down): try again later.
+                threading.Timer(30, lambda: self.api is api and self.session["state"] == "error"
+                                and self.pool.submit(self.verify)).start()
+
+    def set_session(self, state, server, user, error=""):
+        with self.settled:
+            self.session = {"state": state, "server": server, "user": user, "error": error}
+            self.settled.notify_all()
+        emit(dict(type="session", **self.session))
+
+    # --------------------------------------------------------- commands
+
+    def handle(self, msg, client):
+        rid = msg.get("id")
+        cmd = s(msg.get("cmd"), 40)
+        player_cmds = {"toggle", "play", "pause", "next", "previous", "seek", "volume", "repeat",
+                       "shuffle", "jump", "stop", "playSongs", "enqueue", "remove", "playRandom",
+                       "playAlbum", "playPlaylist", "playStarred", "playRadio", "playArtist"}
+        if cmd in player_cmds:
+            self.player_q.put((rid, cmd, msg, client))
+        elif cmd == "cover":
+            # Covers get their own workers so a page of artwork never delays a search.
+            self.covers.submit(self.run, rid, self.c_cover, msg, client)
+        elif hasattr(self, "c_" + cmd):
+            self.pool.submit(self.run, rid, getattr(self, "c_" + cmd), msg, client)
+        else:
+            client.send({"type": "reply", "id": rid, "ok": False, "error": "unknownCommand"})
+
+    def run(self, rid, fn, msg, client):
+        try:
+            data = fn(msg)
+            client.send({"type": "reply", "id": rid, "ok": True, "data": data})
+        except ApiError as err:
+            if err.code == "auth" and self.api:
+                self.set_session("loggedOut", self.api.server, self.api.user, "auth")
+            client.send({"type": "reply", "id": rid, "ok": False, "error": err.code, "message": err.message})
+        except Exception as err:  # keep the helper alive whatever happens
+            log("command failed:", repr(err))
+            client.send({"type": "reply", "id": rid, "ok": False, "error": "internal", "message": s(err, 200)})
+
+    def greet(self, client):
+        """A new bar joined: give it the current picture."""
+        client.send(dict(type="session", **self.session))
+        client.send(self.state_message())
+
+    def player_loop(self):
+        while True:
+            rid, cmd, msg, client = self.player_q.get()
+            self.run(rid, getattr(self, "p_" + cmd), msg, client)
+
+    def need_api(self):
+        # A click right after login or start-up waits for the session instead of failing.
+        with self.settled:
+            self.settled.wait_for(lambda: self.session["state"] not in ("starting", "connecting"), timeout=15)
+        if not self.api or self.session["state"] not in ("ready", "error"):
+            raise ApiError("loggedOut")
+        return self.api
+
+    # session ---------------------------------------------------------
+
+    def c_login(self, msg):
+        server = normalize_url(msg.get("server"))
+        user = s(msg.get("user"), 200).strip()
+        password = msg.get("password")
+        if not user or not isinstance(password, str) or not password:
+            raise ApiError("missing")
+        api = Subsonic(server, user, password)
+        self.set_session("connecting", server, user)
+        try:
+            api.call("ping.view")
+        except ApiError as err:
+            self.set_session("loggedOut", server, user, err.code)
+            raise
+        keyring_store(server, user, password)
+        write_private(CONFIG_FILE, json.dumps({"server": server, "user": user}, indent=2) + "\n")
+        self.api = api
+        self.set_session("ready", server, user)
+        return {}
+
+    def c_logout(self, msg):
+        if self.api:
+            keyring_clear(self.api.server, self.api.user)
+        self.p_stop({})
+        self.api = None
+        try:
+            os.unlink(CONFIG_FILE)
+        except OSError:
+            pass
+        self.set_session("loggedOut", "", "")
+        return {}
+
+    def c_session(self, msg):
+        return self.session
+
+    def c_retry(self, msg):
+        if self.api:
+            self.verify()
+        else:
+            self.restore_session()
+        return self.session
+
+    # library ---------------------------------------------------------
+
+    def c_home(self, msg):
+        kind = s(msg.get("kind"), 20)
+        if kind not in ("newest", "recent", "frequent", "random", "starred", "alphabeticalByName"):
+            kind = "newest"
+        body = self.need_api().call("getAlbumList2.view", [("type", kind), ("size", num(msg.get("size"), 60, 1, 500))])
+        return {"albums": shaped((body.get("albumList2") or {}).get("album"), album)}
+
+    def c_artists(self, msg):
+        body = self.need_api().call("getArtists.view")
+        out = []
+        for idx in (body.get("artists") or {}).get("index") or []:
+            out.extend(shaped(idx.get("artist"), artist, 5000))
+        return {"artists": out[:3000]}
+
+    def c_artist(self, msg):
+        aid = ident(msg.get("artistId"))
+        if not aid:
+            raise ApiError("badId")
+        body = self.need_api().call("getArtist.view", [("id", aid)])
+        a = body.get("artist") or {}
+        albums = shaped(a.get("album"), album)
+        albums.sort(key=lambda x: -x["year"])
+        return {"artist": artist(a), "albums": albums}
+
+    def c_album(self, msg):
+        aid = ident(msg.get("albumId"))
+        if not aid:
+            raise ApiError("badId")
+        body = self.need_api().call("getAlbum.view", [("id", aid)])
+        a = body.get("album") or {}
+        return {"album": album(a), "songs": shaped(a.get("song"), song, 1000)}
+
+    def c_playlists(self, msg):
+        body = self.need_api().call("getPlaylists.view")
+        return {"playlists": shaped((body.get("playlists") or {}).get("playlist"), playlist)}
+
+    def c_playlist(self, msg):
+        pid = ident(msg.get("playlistId"))
+        if not pid:
+            raise ApiError("badId")
+        body = self.need_api().call("getPlaylist.view", [("id", pid)])
+        p = body.get("playlist") or {}
+        return {"playlist": playlist(p), "songs": shaped(p.get("entry"), song, MAX_QUEUE)}
+
+    def c_starred(self, msg):
+        body = self.need_api().call("getStarred2.view")
+        st = body.get("starred2") or {}
+        return {"songs": shaped(st.get("song"), song, MAX_QUEUE), "albums": shaped(st.get("album"), album),
+                "artists": shaped(st.get("artist"), artist)}
+
+    def c_search(self, msg):
+        q = s(msg.get("query"), 200).strip()
+        if not q:
+            return {"artists": [], "albums": [], "songs": []}
+        body = self.need_api().call("search3.view", [("query", q), ("artistCount", 8), ("albumCount", 12),
+                                                     ("songCount", 40)])
+        r = body.get("searchResult3") or {}
+        return {"query": q, "artists": shaped(r.get("artist"), artist), "albums": shaped(r.get("album"), album),
+                "songs": shaped(r.get("song"), song)}
+
+    def c_star(self, msg):
+        api = self.need_api()
+        kind = s(msg.get("kind"), 10)
+        key = {"song": "id", "album": "albumId", "artist": "artistId"}.get(kind)
+        oid = ident(msg.get("itemId"))
+        if not key or not oid:
+            raise ApiError("badId")
+        on = bool(msg.get("on"))
+        api.call("star.view" if on else "unstar.view", [(key, oid)])
+        if kind == "song":
+            with self.state_lock:
+                for it in self.queue:
+                    if it["id"] == oid:
+                        it["starred"] = on
+            self.push_state()
+        return {"kind": kind, "itemId": oid, "on": on}
+
+    def c_cover(self, msg):
+        cid = ident(msg.get("coverId"))
+        size = num(msg.get("size"), 300, 32, 1200)
+        if not cid:
+            raise ApiError("badId")
+        api = self.need_api()
+        host = hashlib.sha1(api.server.encode("utf-8")).hexdigest()[:10]
+        safe = hashlib.sha1(cid.encode("utf-8")).hexdigest()
+        dest = os.path.join(CACHE_DIR, host, "%s-%d.img" % (safe, size))
+        if not os.path.isfile(dest):
+            api.download("getCoverArt.view", [("id", cid), ("size", size)], dest, MAX_COVER_BYTES)
+        return {"coverId": cid, "size": size, "path": dest}
+
+    # player ----------------------------------------------------------
+
+    def stream_url(self, sid):
+        return self.need_api().url("stream.view", [("id", sid)])
+
+    def load(self, songs, start=0, append=False):
+        songs = [x for x in songs if x and ident(x.get("id"))][:MAX_QUEUE]
+        if not songs:
+            raise ApiError("empty")
+        api = self.need_api()
+        self.mpv.ensure()
+        with self.state_lock:
+            if not append or not self.queue:
+                self.mpv.command("stop")
+                self.mpv.command("playlist-clear")
+                self.queue = []
+                self.scrobbled_for = None
+                self.now_playing_for = None
+            was_empty = not self.queue
+            for it in songs:
+                # The title rides along so MPRIS never falls back to the
+                # (token-bearing) URL before the stream's tags are read.
+                title = (it["artist"] + " - " + it["title"]) if it["artist"] else it["title"]
+                self.mpv.command("loadfile", api.url("stream.view", [("id", it["id"])]), "append", -1,
+                                 {"force-media-title": title})
+            self.queue.extend(songs)
+            self.queue_rev += 1
+            if not append or was_empty:
+                start = max(0, min(len(songs) - 1, start)) if not append else 0
+                self.mpv.command("set_property", "playlist-pos", start)
+                self.mpv.set("pause", False)
+        self.save_queue()
+        self.push_state()
+        return {"count": len(self.queue)}
+
+    def p_playSongs(self, msg):
+        songs = shaped(msg.get("songs"), lambda d: song_from_client(d), MAX_QUEUE)
+        if msg.get("shuffle"):
+            random.shuffle(songs)
+        return self.load(songs, num(msg.get("start"), 0, 0, MAX_QUEUE))
+
+    def p_enqueue(self, msg):
+        songs = shaped(msg.get("songs"), lambda d: song_from_client(d), MAX_QUEUE)
+        return self.load(songs, append=True)
+
+    def p_playAlbum(self, msg):
+        r = self.c_album({"albumId": msg.get("albumId")})
+        songs = r["songs"]
+        if msg.get("shuffle"):
+            random.shuffle(songs)
+        return self.load(songs)
+
+    def p_playPlaylist(self, msg):
+        r = self.c_playlist({"playlistId": msg.get("playlistId")})
+        songs = r["songs"]
+        if msg.get("shuffle"):
+            random.shuffle(songs)
+        return self.load(songs)
+
+    def p_playStarred(self, msg):
+        songs = self.c_starred({})["songs"]
+        random.shuffle(songs)
+        return self.load(songs)
+
+    def p_playRandom(self, msg):
+        body = self.need_api().call("getRandomSongs.view", [("size", num(msg.get("size"), 100, 1, 500))])
+        return self.load(shaped((body.get("randomSongs") or {}).get("song"), song))
+
+    def p_playArtist(self, msg):
+        """Every song of an artist, shuffled."""
+        r = self.c_artist({"artistId": msg.get("artistId")})
+        songs = []
+        for a in r["albums"][:40]:
+            songs.extend(self.c_album({"albumId": a["id"]})["songs"])
+        random.shuffle(songs)
+        return self.load(songs)
+
+    def p_playRadio(self, msg):
+        """Instant mix from a song or an artist (Navidrome uses Last.fm/ListenBrainz data when configured)."""
+        api = self.need_api()
+        oid = ident(msg.get("itemId"))
+        if not oid:
+            raise ApiError("badId")
+        songs = []
+        try:
+            body = api.call("getSimilarSongs2.view", [("id", oid), ("count", 80)])
+            songs = shaped((body.get("similarSongs2") or {}).get("song"), song)
+        except ApiError as err:
+            if err.code in ("auth", "network"):
+                raise
+        if msg.get("kind") == "song" and msg.get("seed"):
+            seed = song_from_client(msg.get("seed"))
+            if seed:
+                songs = [seed] + [x for x in songs if x["id"] != seed["id"]]
+        if len(songs) < 5 and msg.get("artistName"):
+            body = api.call("getTopSongs.view", [("artist", s(msg.get("artistName"), 200)), ("count", 50)])
+            songs += shaped((body.get("topSongs") or {}).get("song"), song)
+        if len(songs) < 2:
+            raise ApiError("noRadio")
+        return self.load(songs)
+
+    def p_jump(self, msg):
+        if not self.mpv.alive():
+            return {}
+        with self.state_lock:
+            i = num(msg.get("index"), -1, -1, len(self.queue) - 1)
+        if i < 0:
+            raise ApiError("badIndex")
+        self.mpv.set("playlist-pos", i)
+        self.mpv.set("pause", False)
+        return {}
+
+    def p_remove(self, msg):
+        with self.state_lock:
+            i = num(msg.get("index"), -1, -1, len(self.queue) - 1)
+            if i < 0:
+                raise ApiError("badIndex")
+            self.mpv.command("playlist-remove", i)
+            del self.queue[i]
+            self.queue_rev += 1
+        self.save_queue()
+        self.push_state()
+        return {}
+
+    def p_toggle(self, msg):
+        with self.state_lock:
+            empty = not self.queue
+        if empty:
+            return self.p_playRandom({})
+        if not self.mpv.alive():
+            # Queue kept from an earlier session: load it again where it stopped.
+            with self.state_lock:
+                songs, start = list(self.queue), max(0, self.pos)
+                self.queue = []
+            return self.load(songs, start)
+        if self.idle:
+            # Ran off the end of the queue: start it again.
+            self.mpv.command("set_property", "playlist-pos", max(0, self.pos))
+            self.mpv.set("pause", False)
+            return {}
+        self.mpv.command("cycle", "pause", wait=False)
+        return {}
+
+    def p_play(self, msg):
+        if not self.mpv.alive():
+            return {}
+        self.mpv.set("pause", False)
+        return {}
+
+    def p_pause(self, msg):
+        if not self.mpv.alive():
+            return {}
+        self.mpv.set("pause", True)
+        return {}
+
+    def p_next(self, msg):
+        if not self.mpv.alive():
+            return {}
+        self.mpv.command("playlist-next", "weak", wait=False)
+        return {}
+
+    def p_previous(self, msg):
+        if not self.mpv.alive():
+            return {}
+        # Like every player: back to the start if we are past 4 seconds.
+        if self.position > 4:
+            self.mpv.command("seek", 0, "absolute", wait=False)
+        else:
+            self.mpv.command("playlist-prev", "weak", wait=False)
+        return {}
+
+    def p_seek(self, msg):
+        if not self.mpv.alive():
+            return {}
+        try:
+            secs = max(0.0, float(msg.get("seconds")))
+        except (TypeError, ValueError):
+            raise ApiError("badValue")
+        self.mpv.command("seek", secs, "absolute", wait=False)
+        self.position = secs
+        self.push_state()
+        return {}
+
+    def p_volume(self, msg):
+        self.volume = num(msg.get("volume"), self.volume, 0, 130)
+        if self.mpv.alive():
+            self.mpv.set("volume", self.volume)
+        self.save_queue()
+        self.push_state()
+        return {}
+
+    def p_repeat(self, msg):
+        mode = s(msg.get("mode"), 5)
+        if mode not in ("off", "all", "one"):
+            mode = {"off": "all", "all": "one", "one": "off"}[self.repeat]
+        self.repeat = mode
+        if self.mpv.alive():
+            self.mpv.set("loop-file", "inf" if mode == "one" else "no")
+            self.mpv.set("loop-playlist", "inf" if mode == "all" else "no")
+        self.push_state()
+        return {"mode": mode}
+
+    def p_shuffle(self, msg):
+        """Shuffle what is left after the current track (mpv's own playlist, so media keys follow)."""
+        with self.state_lock:
+            n = len(self.queue)
+            cur = self.pos
+            if n - cur - 1 < 2:
+                return {}
+            rest = list(range(cur + 1, n))
+            order = rest[:]
+            random.shuffle(order)
+            # Apply as a series of playlist-move calls, mirrored in self.queue.
+            items = self.queue[:]
+            target = list(range(cur + 1)) + order
+            current = list(range(n))
+            for dest, src in enumerate(target):
+                at = current.index(src)
+                if at != dest:
+                    self.mpv.command("playlist-move", at, dest)
+                    current.insert(dest, current.pop(at))
+            self.queue = [items[i] for i in target]
+            self.queue_rev += 1
+            self.shuffled = True
+        self.save_queue()
+        self.push_state()
+        return {}
+
+    def p_stop(self, msg):
+        if self.mpv.alive():
+            self.mpv.command("stop")
+            self.mpv.command("playlist-clear")
+        with self.state_lock:
+            self.queue = []
+            self.queue_rev += 1
+            self.pos = -1
+        self.save_queue()
+        self.push_state()
+        return {}
+
+    # --------------------------------------------------------- mpv events
+
+    def on_mpv_event(self, msg):
+        ev = msg.get("event")
+        if ev == "property-change":
+            name, data = msg.get("name"), msg.get("data")
+            with self.state_lock:
+                if name == "pause":
+                    self.paused = bool(data)
+                elif name == "playlist-pos":
+                    self.pos = data if isinstance(data, int) else -1
+                    self.position = 0
+                elif name == "duration":
+                    self.duration = float(data) if isinstance(data, (int, float)) else 0
+                elif name == "volume" and isinstance(data, (int, float)):
+                    self.volume = int(round(data))
+                elif name == "idle-active":
+                    self.idle = bool(data)
+                elif name == "loop-file":
+                    if data not in (False, "no", None):
+                        self.repeat = "one"
+                    elif self.repeat == "one":
+                        self.repeat = "off"
+                elif name == "loop-playlist":
+                    if data not in (False, "no", None):
+                        self.repeat = "all"
+                    elif self.repeat == "all":
+                        self.repeat = "off"
+            if name == "playlist-pos":
+                self.pool.submit(self.now_playing)
+                self.save_queue()
+            self.push_state()
+        elif ev in ("file-loaded", "seek", "playback-restart"):
+            self.push_state()
+        elif ev == "end-file" and msg.get("reason") == "error":
+            emit({"type": "error", "error": "streamFailed", "message": s(msg.get("file_error"), 200)})
+        elif ev == "mpv-gone":
+            with self.state_lock:
+                self.paused = True
+                self.idle = True
+                self.pos = -1
+            self.push_state()
+
+    def current(self):
+        with self.state_lock:
+            if 0 <= self.pos < len(self.queue):
+                return self.queue[self.pos]
+        return None
+
+    def now_playing(self):
+        cur = self.current()
+        if not cur or not self.api or self.session["state"] != "ready":
+            return
+        key = (self.pos, cur["id"])
+        if self.now_playing_for == key:
+            return
+        self.now_playing_for = key
+        try:
+            self.api.call("scrobble.view", [("id", cur["id"]), ("submission", "false")])
+        except ApiError:
+            pass
+
+    def maybe_scrobble(self):
+        cur = self.current()
+        if not cur or self.paused or not self.api:
+            return
+        key = (self.pos, cur["id"])
+        if self.scrobbled_for == key:
+            return
+        dur = self.duration or cur.get("duration") or 0
+        if dur <= 30:
+            return
+        if self.position >= min(dur / 2, 240):
+            self.scrobbled_for = key
+            ts = int(time.time() * 1000)
+            self.pool.submit(self._scrobble, cur["id"], ts)
+
+    def _scrobble(self, sid, ts):
+        try:
+            self.api.call("scrobble.view", [("id", sid), ("submission", "true"), ("time", ts)])
+        except ApiError as err:
+            log("scrobble failed:", err.code)
+
+    def ticker(self):
+        """Position updates once a second, only while something plays."""
+        while True:
+            time.sleep(1)
+            if not self.mpv.alive() or self.paused or self.idle:
+                continue
+            p = self.mpv.get("time-pos")
+            if isinstance(p, (int, float)):
+                self.position = float(p)
+                self.maybe_scrobble()
+                self.push_state()
+
+    # --------------------------------------------------------- state
+
+    def push_state(self):
+        """Coalesced: a burst of mpv events becomes one update for the bar."""
+        with self.state_lock:
+            if self._push_pending:
+                return
+            self._push_pending = True
+        threading.Timer(0.08, self._flush_state).start()
+
+    def _flush_state(self):
+        with self.state_lock:
+            self._push_pending = False
+        emit(self.state_message())
+
+    def state_message(self):
+        with self.state_lock:
+            cur = self.current()
+            return {
+                "type": "state",
+                "playing": not self.paused and not self.idle and cur is not None,
+                "paused": self.paused,
+                "index": self.pos,
+                "count": len(self.queue),
+                "position": round(self.position, 1),
+                "duration": round(self.duration or (cur or {}).get("duration", 0), 1),
+                "volume": self.volume,
+                "repeat": self.repeat,
+                "song": cur,
+                "queueRev": self.queue_rev,
+            }
+
+    def c_queue(self, msg):
+        with self.state_lock:
+            return {"songs": self.queue[:MAX_QUEUE], "index": self.pos}
+
+    def save_queue(self):
+        if self.restoring:
+            return
+        with self.state_lock:
+            data = {"songs": self.queue, "index": self.pos, "volume": self.volume}
+        try:
+            write_private(QUEUE_FILE, json.dumps(data, ensure_ascii=False))
+        except OSError as err:
+            log("cannot save queue:", err)
+
+    def restore_queue(self, data, offline=False):
+        """Reattach to an mpv that kept playing across a shell reload, or,
+        with no mpv running, keep the last queue ready for the next play."""
+        songs = shaped(data.get("songs"), song_from_client, MAX_QUEUE)
+        self.volume = num(data.get("volume"), 80, 0, 130)
+        if offline:
+            with self.state_lock:
+                self.queue = songs
+                self.queue_rev += 1
+                self.pos = num(data.get("index"), 0, 0, max(0, len(songs) - 1)) if songs else -1
+            return
+        count = self.mpv.get("playlist-count")
+        if isinstance(count, int) and count == len(songs):
+            with self.state_lock:
+                self.queue = songs
+                self.queue_rev += 1
+                pos = self.mpv.get("playlist-pos")
+                self.pos = pos if isinstance(pos, int) else -1
+                self.paused = bool(self.mpv.get("pause"))
+                self.idle = bool(self.mpv.get("idle-active"))
+        # Otherwise mpv holds a playlist we know nothing about: leave it
+        # playing; the next thing the user plays replaces it.
+
+
+def prune_covers(limit=200 * 1024 * 1024):
+    """Keep the artwork cache under `limit`, dropping the least recently used."""
+    files = []
+    for dirpath, _, names in os.walk(CACHE_DIR):
+        for n in names:
+            p = os.path.join(dirpath, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            files.append((st.st_atime, st.st_size, p))
+    total = sum(f[1] for f in files)
+    for _, size, p in sorted(files):
+        if total <= limit:
+            break
+        try:
+            os.unlink(p)
+            total -= size
+        except OSError:
+            pass
+
+
+def song_from_client(d):
+    """A song dict coming back from the QML side or the state file: re-validate every field."""
+    if not isinstance(d, dict):
+        return None
+    out = song({
+        "id": d.get("id"), "title": d.get("title"), "artist": d.get("artist"), "artistId": d.get("artistId"),
+        "album": d.get("album"), "albumId": d.get("albumId"), "coverArt": d.get("coverArt"),
+        "duration": d.get("duration"), "track": d.get("track"), "discNumber": d.get("disc"),
+        "year": d.get("year"), "starred": d.get("starred"),
+    })
+    if out:
+        out["format"] = s(d.get("format"), 20)
+    return out
+
+
+def serve_clients(app, path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old = os.umask(0o177)
+    try:
+        srv.bind(path)
+    finally:
+        os.umask(old)
+    srv.listen(8)
+    while True:
+        conn, _ = srv.accept()
+        # Same user only: the runtime dir is private, check the peer anyway.
+        try:
+            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            uid = int.from_bytes(creds[4:8], sys.byteorder)
+        except OSError:
+            uid = -1
+        if uid != os.getuid():
+            conn.close()
+            continue
+        client = SocketClient(conn)
+        HUB.add(client)
+        app.greet(client)
+        threading.Thread(target=read_client, args=(app, client), daemon=True).start()
+
+
+def read_lines(stream):
+    for raw in stream:
+        line = raw.strip()
+        if not line or len(line) > 4 * 1024 * 1024:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(msg, dict):
+            yield msg
+
+
+def read_client(app, client):
+    try:
+        with client.conn.makefile("rb") as fh:
+            for msg in read_lines(fh):
+                app.handle(msg, client)
+    except OSError:
+        pass
+    HUB.drop(client)
+
+
+def relay(path):
+    """Another bar already runs the helper: just pass lines through."""
+    sk = None
+    for _ in range(50):
+        sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sk.connect(path)
+            break
+        except OSError:
+            sk.close()
+            sk = None
+            time.sleep(0.1)
+    if sk is None:
+        log("no primary helper answering")
+        os._exit(1)
+
+    def up():
+        try:
+            for raw in sys.stdin.buffer:
+                sk.sendall(raw)
+        except OSError:
+            pass
+        os._exit(0)
+
+    threading.Thread(target=up, daemon=True).start()
+    try:
+        while True:
+            chunk = sk.recv(65536)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+    except (OSError, ValueError):
+        pass
+    # The primary went away: exit, the widget starts us again and one of
+    # the bars becomes the new primary.
+    os._exit(0)
+
+
+def main():
+    import fcntl
+    rt = runtime_dir()
+    ctl = os.path.join(rt, APP + ".sock")
+    lock_fd = os.open(os.path.join(rt, APP + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        relay(ctl)
+        return
+    stdio = StdioClient()
+    HUB.add(stdio)
+    app = App()
+    threading.Thread(target=serve_clients, args=(app, ctl), daemon=True).start()
+    app.start()
+    for msg in read_lines(sys.stdin):
+        app.handle(msg, stdio)
+    # The shell went away (reload or logout). mpv keeps playing on its own;
+    # the next helper reattaches to it.
+    app.save_queue()
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()
