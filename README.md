@@ -47,7 +47,7 @@ helper and the same queue.
 ## Requirements
 
 - `mpv` and `python3` (standard on Omarchy).
-- `mpv-mpris` for media keys: `omarchy pkg add mpv-mpris` (optional).
+- `mpv-mpris` (Arch package of the same name) for media keys, optional.
 - A Secret Service keyring for the password (`secret-tool`, GNOME Keyring),
   standard on Omarchy.
 
