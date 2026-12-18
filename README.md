@@ -92,7 +92,7 @@ bindd = SUPER ALT, R, Random mix, exec, omarchy-shell arthur-pbty.navidrome rand
 - Requests use Subsonic token authentication (a salted hash, new salt each
   time). Stream URLs carry that token, so they go to `mpv` over its private
   socket in `$XDG_RUNTIME_DIR` and are never written to disk; the saved queue
-  (`~/.local/state/omarchy-navidrome/queue.json`, mode 600) holds song ids only.
+  (`~/.local/state/omarchy-navidrome/queue.json`, mode 600) holds song ids and titles, no token.
 - Everything the server sends is size-limited and validated, and shown as
   plain text. Covers are cached in `~/.cache/omarchy-navidrome` (200 MB max).
 - The plugin only talks to the server you sign in to. Use an `https://`
