@@ -169,7 +169,7 @@ function filterArtists(list, query) {
 
 function errorKey(code) {
   var known = ["auth", "network", "http", "badUrl", "noKeyring", "noMpv", "server", "badResponse", "tooBig",
-               "missing", "loggedOut", "noRadio", "empty", "streamFailed", "noPassword", "helperDied"]
+               "missing", "loggedOut", "noRadio", "empty", "streamFailed", "noPassword", "helperDied", "busy"]
   return "error." + (known.indexOf(code) >= 0 ? code : "generic")
 }
 

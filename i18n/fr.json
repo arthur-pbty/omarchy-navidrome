@@ -48,9 +48,18 @@
   "repeat.all": "Répétition : tout",
   "repeat.one": "Répétition : ce titre",
   "state.loading": "Chargement…",
-  "notice.queued": { "one": "%1 titre ajouté à la file", "other": "%1 titres ajoutés à la file" },
-  "count.songs": { "one": "%1 titre", "other": "%1 titres" },
-  "count.albums": { "one": "%1 album", "other": "%1 albums" },
+  "notice.queued": {
+    "one": "%1 titre ajouté à la file",
+    "other": "%1 titres ajoutés à la file"
+  },
+  "count.songs": {
+    "one": "%1 titre",
+    "other": "%1 titres"
+  },
+  "count.albums": {
+    "one": "%1 album",
+    "other": "%1 albums"
+  },
   "empty.home": "Aucun album.",
   "empty.artists": "Aucun artiste.",
   "empty.playlists": "Aucune playlist.",
@@ -76,5 +85,6 @@
   "error.streamFailed": "Un titre n'a pas pu être lu, il a été passé.",
   "error.noPassword": "Mot de passe introuvable dans le trousseau, reconnecte-toi.",
   "error.helperDied": "Le service a redémarré, réessaie.",
+  "error.busy": "Le serveur est lent, trop de requêtes attendent.",
   "error.generic": "Une erreur est survenue."
 }

@@ -25,6 +25,8 @@ Only the Python standard library is used.
 """
 
 import hashlib
+import http.client
+import ssl
 import json
 import os
 import queue
@@ -38,9 +40,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 APP = "omarchy-navidrome"
@@ -60,7 +60,12 @@ MAX_COVER_BYTES = 6 * 1024 * 1024
 MAX_LIST = 500
 MAX_QUEUE = 2000
 MAX_STR = 300
-HTTP_TIMEOUT = 12
+HTTP_TIMEOUT = 12          # per socket operation
+JSON_DEADLINE = 20         # whole request: connect, headers and body
+COVER_DEADLINE = 15
+MAX_PENDING = 32           # library requests waiting for a worker
+MAX_PENDING_COVERS = 96
+COVER_CACHE_LIMIT = 200 * 1024 * 1024
 ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 MPRIS_SCRIPTS = ("/usr/lib/mpv-mpris/mpris.so", "/etc/mpv/scripts/mpris.so", "/usr/share/mpv/scripts/mpris.so")
 
@@ -282,18 +287,87 @@ class Subsonic:
     def url(self, endpoint, extra=None):
         return "%s/rest/%s?%s" % (self.server, endpoint, urllib.parse.urlencode(self.params(extra)))
 
+    def fetch(self, url, limit, deadline, want_image=False):
+        """GET with a hard deadline over the whole exchange.
+
+        Socket timeouts alone bound each read, not a server that drips
+        bytes; a watchdog shuts the socket down when the deadline passes.
+        """
+        end = time.monotonic() + deadline
+        for _ in range(4):                      # follows up to 3 redirects
+            parts = urllib.parse.urlsplit(url)
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                raise ApiError("badUrl")
+            left = end - time.monotonic()
+            if left <= 0:
+                raise ApiError("network", "timed out")
+            if parts.scheme == "https":
+                conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=min(HTTP_TIMEOUT, left),
+                                                   context=ssl.create_default_context())
+            else:
+                conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=min(HTTP_TIMEOUT, left))
+            expired = threading.Event()
+            # Our own reference: http.client lets go of conn.sock as soon as
+            # a "Connection: close" response starts.
+            held = []
+
+            def kill(socks=held, flag=expired):
+                flag.set()
+                for sock in socks:
+                    try:
+                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+            watchdog = threading.Timer(left, kill)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                path = parts.path + ("?" + parts.query if parts.query else "")
+                conn.connect()
+                held.append(conn.sock)
+                if expired.is_set():
+                    raise ApiError("network", "timed out")
+                conn.request("GET", path, headers={"User-Agent": CLIENT, "Accept-Encoding": "identity"})
+                resp = conn.getresponse()
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = resp.getheader("Location", "")
+                    url = urllib.parse.urljoin(url, loc)
+                    continue
+                if resp.status in (401, 403):
+                    raise ApiError("auth", "HTTP %d" % resp.status)
+                if resp.status != 200:
+                    raise ApiError("http", "HTTP %d" % resp.status)
+                if want_image and not (resp.getheader("Content-Type") or "").startswith("image/"):
+                    raise ApiError("badResponse")
+                length = resp.getheader("Content-Length") or ""
+                if length.isdigit() and int(length) > limit:
+                    raise ApiError("tooBig")
+                chunks, size = [], 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > limit:
+                        raise ApiError("tooBig")
+                    chunks.append(chunk)
+                if expired.is_set():
+                    raise ApiError("network", "timed out")
+                return b"".join(chunks)
+            except ApiError:
+                raise
+            except (OSError, http.client.HTTPException, ValueError) as err:
+                if expired.is_set():
+                    raise ApiError("network", "timed out")
+                raise ApiError("network", s(err, 200))
+            finally:
+                watchdog.cancel()
+                conn.close()
+        raise ApiError("http", "too many redirects")
+
     def call(self, endpoint, extra=None):
-        req = urllib.request.Request(self.url(endpoint, [("f", "json")] + list(extra or [])),
-                                     headers={"User-Agent": CLIENT})
-        try:
-            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-                raw = resp.read(MAX_JSON_BYTES + 1)
-        except urllib.error.HTTPError as err:
-            raise ApiError("auth" if err.code in (401, 403) else "http", "HTTP %d" % err.code)
-        except (urllib.error.URLError, OSError, TimeoutError) as err:
-            raise ApiError("network", s(getattr(err, "reason", err), 200))
-        if len(raw) > MAX_JSON_BYTES:
-            raise ApiError("tooBig")
+        raw = self.fetch(self.url(endpoint, [("f", "json")] + list(extra or [])), MAX_JSON_BYTES, JSON_DEADLINE)
         try:
             body = json.loads(raw.decode("utf-8", "replace"))["subsonic-response"]
         except (ValueError, KeyError, TypeError):
@@ -305,24 +379,13 @@ class Subsonic:
         return body
 
     def download(self, endpoint, extra, dest, limit):
-        req = urllib.request.Request(self.url(endpoint, extra), headers={"User-Agent": CLIENT})
-        try:
-            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-                ctype = resp.headers.get("Content-Type", "")
-                if not ctype.startswith("image/"):
-                    raise ApiError("badResponse")
-                data = resp.read(limit + 1)
-        except urllib.error.HTTPError as err:
-            raise ApiError("http", "HTTP %d" % err.code)
-        except (urllib.error.URLError, OSError, TimeoutError) as err:
-            raise ApiError("network", s(getattr(err, "reason", err), 200))
-        if len(data) > limit:
-            raise ApiError("tooBig")
+        data = self.fetch(self.url(endpoint, extra), limit, COVER_DEADLINE, want_image=True)
         private_dir(os.path.dirname(dest))
         tmp = dest + ".%d.tmp" % threading.get_ident()
         with open(tmp, "wb") as fh:
             fh.write(data)
         os.replace(tmp, dest)
+        return len(data)
 
 
 # ------------------------------------------------------------------ shaping
@@ -592,6 +655,10 @@ class App:
         self._push_pending = False
         self._last_push = 0
         self.restoring = False
+        self.pending_lock = threading.Lock()
+        self.pending = {"pool": 0, "covers": 0}
+        self.cache_lock = threading.Lock()
+        self.cache_size = None         # bytes in the cover cache, counted on first use
 
     # --------------------------------------------------------- lifecycle
 
@@ -599,7 +666,7 @@ class App:
         threading.Thread(target=self.player_loop, daemon=True).start()
         threading.Thread(target=self.ticker, daemon=True).start()
         self.pool.submit(self.restore_session)
-        self.pool.submit(prune_covers)
+        self.covers.submit(self.add_to_cache, 0)
         # Read the saved queue before mpv's first events can overwrite it.
         try:
             saved = json.loads(read_small(QUEUE_FILE, 8 * 1024 * 1024) or "{}")
@@ -660,14 +727,34 @@ class App:
                        "shuffle", "jump", "stop", "playSongs", "enqueue", "remove", "playRandom",
                        "playAlbum", "playPlaylist", "playStarred", "playRadio", "playArtist"}
         if cmd in player_cmds:
+            if self.player_q.qsize() >= MAX_PENDING:
+                client.send({"type": "reply", "id": rid, "ok": False, "error": "busy"})
+                return
             self.player_q.put((rid, cmd, msg, client))
         elif cmd == "cover":
             # Covers get their own workers so a page of artwork never delays a search.
-            self.covers.submit(self.run, rid, self.c_cover, msg, client)
+            self.submit_bounded("covers", MAX_PENDING_COVERS, self.covers, rid, self.c_cover, msg, client)
         elif hasattr(self, "c_" + cmd):
-            self.pool.submit(self.run, rid, getattr(self, "c_" + cmd), msg, client)
+            self.submit_bounded("pool", MAX_PENDING, self.pool, rid, getattr(self, "c_" + cmd), msg, client)
         else:
             client.send({"type": "reply", "id": rid, "ok": False, "error": "unknownCommand"})
+
+    def submit_bounded(self, name, cap, executor, rid, fn, msg, client):
+        """Refuse new work rather than queue without end behind a slow server."""
+        with self.pending_lock:
+            if self.pending[name] >= cap:
+                client.send({"type": "reply", "id": rid, "ok": False, "error": "busy"})
+                return
+            self.pending[name] += 1
+
+        def job():
+            try:
+                self.run(rid, fn, msg, client)
+            finally:
+                with self.pending_lock:
+                    self.pending[name] -= 1
+
+        executor.submit(job)
 
     def run(self, rid, fn, msg, client):
         try:
@@ -831,7 +918,7 @@ class App:
         safe = hashlib.sha1(cid.encode("utf-8")).hexdigest()
         dest = os.path.join(CACHE_DIR, host, "%s-%d.img" % (safe, size))
         if not os.path.isfile(dest):
-            api.download("getCoverArt.view", [("id", cid), ("size", size)], dest, MAX_COVER_BYTES)
+            self.add_to_cache(api.download("getCoverArt.view", [("id", cid), ("size", size)], dest, MAX_COVER_BYTES))
         return {"coverId": cid, "size": size, "path": dest}
 
     # player ----------------------------------------------------------
@@ -1201,6 +1288,16 @@ class App:
                 "queueRev": self.queue_rev,
             }
 
+    def add_to_cache(self, nbytes):
+        """Keep the cover cache under its limit as covers arrive, not just at start-up."""
+        with self.cache_lock:
+            if self.cache_size is None:
+                self.cache_size = prune_covers(COVER_CACHE_LIMIT)
+            self.cache_size += nbytes
+            if self.cache_size > COVER_CACHE_LIMIT:
+                # Down to 80 % so this does not run again on the very next cover.
+                self.cache_size = prune_covers(int(COVER_CACHE_LIMIT * 0.8))
+
     def c_queue(self, msg):
         with self.state_lock:
             return {"songs": self.queue[:MAX_QUEUE], "index": self.pos}
@@ -1239,8 +1336,8 @@ class App:
         # playing; the next thing the user plays replaces it.
 
 
-def prune_covers(limit=200 * 1024 * 1024):
-    """Keep the artwork cache under `limit`, dropping the least recently used."""
+def prune_covers(limit):
+    """Bring the artwork cache under `limit`, least recently used first; returns its size."""
     files = []
     for dirpath, _, names in os.walk(CACHE_DIR):
         for n in names:
@@ -1259,6 +1356,7 @@ def prune_covers(limit=200 * 1024 * 1024):
             total -= size
         except OSError:
             pass
+    return total
 
 
 def song_from_client(d):

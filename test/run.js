@@ -110,4 +110,8 @@ assert.strictEqual(reply(6).error, "badUrl")
 assert.strictEqual(reply(7).error, "badId")
 fs.rmSync(tmp, { recursive: true, force: true })
 
+// Network deadline, cache limit and bounded queues.
+const h = spawnSync("python3", ["-I", path.join(__dirname, "test_helper.py")], { timeout: 60000 })
+assert.strictEqual(h.status, 0, h.stderr.toString())
+
 console.log("ok")

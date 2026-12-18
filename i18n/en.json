@@ -48,9 +48,18 @@
   "repeat.all": "Repeat: all",
   "repeat.one": "Repeat: this song",
   "state.loading": "Loading…",
-  "notice.queued": { "one": "%1 song added to the queue", "other": "%1 songs added to the queue" },
-  "count.songs": { "one": "%1 song", "other": "%1 songs" },
-  "count.albums": { "one": "%1 album", "other": "%1 albums" },
+  "notice.queued": {
+    "one": "%1 song added to the queue",
+    "other": "%1 songs added to the queue"
+  },
+  "count.songs": {
+    "one": "%1 song",
+    "other": "%1 songs"
+  },
+  "count.albums": {
+    "one": "%1 album",
+    "other": "%1 albums"
+  },
   "empty.home": "No albums.",
   "empty.artists": "No artists.",
   "empty.playlists": "No playlists.",
@@ -76,5 +85,6 @@
   "error.streamFailed": "A song could not be played, skipped.",
   "error.noPassword": "Password not found in the keyring, sign in again.",
   "error.helperDied": "The helper restarted, try again.",
+  "error.busy": "The server is slow, too many requests are waiting.",
   "error.generic": "Something went wrong."
 }
