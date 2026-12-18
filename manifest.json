@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "arthur-pbty.navidrome",
-  "name": "Navidrome",
+  "name": "Navidrome Player",
   "version": "1.0.0",
   "author": "Arthur Puechberty",
   "license": "MIT",
@@ -13,7 +13,7 @@
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "Navidrome",
+    "displayName": "Navidrome Player",
     "description": "Now playing in the bar. Left click: player, search and library. Right click: play/pause. Middle click: next. Scroll: volume.",
     "category": "Media",
     "aliases": [

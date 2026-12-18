@@ -1,4 +1,4 @@
-# Navidrome for Omarchy
+# Navidrome Player for Omarchy
 
 Play your [Navidrome](https://www.navidrome.org) library from the Omarchy bar.
 Works with any Subsonic-API server (Navidrome, Gonic, Airsonic, Ampache…).
